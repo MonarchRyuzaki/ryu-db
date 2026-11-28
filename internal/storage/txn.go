@@ -3,8 +3,11 @@ package storage
 import (
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var lastGeneratedTxID atomic.Uint64
 
 const TXN_RUNNING = 0
 const TXN_COMMITED = 1
@@ -102,10 +105,33 @@ func (t *TransactionManager) PruneTables(minActive TxnID) {
 	}
 }
 
-// generateTxID generates a monotonically increasing Transaction ID.
-// For now, we use UnixNano to guarantee unique, increasing IDs.
+// AdvanceMinTxID ensures subsequent GenerateTxID calls yield strictly greater IDs than minID.
+func AdvanceMinTxID(minID TxnID) {
+	target := uint64(minID)
+	for {
+		prev := lastGeneratedTxID.Load()
+		if prev >= target {
+			return
+		}
+		if lastGeneratedTxID.CompareAndSwap(prev, target) {
+			return
+		}
+	}
+}
+
+// GenerateTxID generates a strictly monotonically increasing Transaction ID.
 func GenerateTxID() TxnID {
-	return TxnID(time.Now().UnixNano())
+	now := uint64(time.Now().UnixNano())
+	for {
+		prev := lastGeneratedTxID.Load()
+		next := now
+		if next <= prev {
+			next = prev + 1
+		}
+		if lastGeneratedTxID.CompareAndSwap(prev, next) {
+			return TxnID(next)
+		}
+	}
 }
 
 // BuildMVCCKey formats the key as: [UserKey] + [\x00] + [8-byte BigEndian TxID]

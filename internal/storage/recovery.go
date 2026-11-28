@@ -39,6 +39,7 @@ func (tree *BTree) Recover() error {
 	// Analysis Phase
 	dpt := make(map[uint32]uint64) // Dirty Page Table
 	att := make(map[uint64]uint64) // Active Transaction Table: TxnID -> LastLSN
+	var maxRecoveredTxnID uint64
 	lsn := checkpointLSN
 	if lsn == 0 {
 		// Only skip 4 bytes if the file actually has the magic header
@@ -53,6 +54,10 @@ func (tree *BTree) Recover() error {
 		rec, size, err := wal.ReadRecord(lsn)
 		if err != nil {
 			break // Reached EOF
+		}
+
+		if rec.TxnID > maxRecoveredTxnID {
+			maxRecoveredTxnID = rec.TxnID
 		}
 
 		if rec.OpType == LogOpCheckpoint {
@@ -206,6 +211,10 @@ func (tree *BTree) Recover() error {
 		} else {
 			att[maxTxn] = rec.PrevLSN
 		}
+	}
+
+	if maxRecoveredTxnID > 0 {
+		AdvanceMinTxID(TxnID(maxRecoveredTxnID))
 	}
 
 	fmt.Printf("[Recovery] Undo Phase Complete. Undid %d operations.\n", undoCount)
