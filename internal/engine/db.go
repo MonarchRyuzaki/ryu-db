@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/MonarchRyuzaki/ryu-db/internal/storage"
@@ -25,7 +26,7 @@ func (db *DB) Set(txID storage.TxnID, key string, value string) error {
 	mvccKey := storage.BuildMVCCKey([]byte(key), uint64(txID))
 	err := db.index.Insert(mvccKey, []byte(value), db.txMgr)
 	if err != nil {
-		if strings.HasPrefix(err.Error(), "write-write conflict") {
+		if errors.Is(err, storage.ErrWriteConflict) || strings.HasPrefix(err.Error(), "write-write conflict") {
 			db.index.Rollback(txID, db.txMgr)
 		}
 		return err
@@ -49,12 +50,17 @@ func (db *DB) Delete(txID storage.TxnID, key string) error {
 	mvccKey := storage.BuildMVCCKey([]byte(key), uint64(txID))
 	err := db.index.Delete(mvccKey, db.txMgr)
 	if err != nil {
-		if strings.HasPrefix(err.Error(), "write-write conflict") {
+		if errors.Is(err, storage.ErrWriteConflict) || strings.HasPrefix(err.Error(), "write-write conflict") {
 			db.index.Rollback(txID, db.txMgr)
 		}
 		return err
 	}
 	return nil
+}
+
+// Keys returns all live, committed user keys visible to txID in lexicographical order.
+func (db *DB) Keys(txID storage.TxnID) ([]string, error) {
+	return db.index.Keys(txID, db.txMgr)
 }
 
 // Rollback manually aborts a transaction, triggering the undo phase.

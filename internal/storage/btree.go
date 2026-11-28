@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -30,6 +31,7 @@ type Index interface {
 	Find(key []byte) ([]byte, error)
 	FindLatest(mvccUserKey []byte, txMgr *TransactionManager) ([]byte, error)
 	Delete(key []byte, txMgr *TransactionManager) error
+	Keys(readerTxID TxnID, txMgr *TransactionManager) ([]string, error)
 	Rollback(txid TxnID, txMgr *TransactionManager) error
 	Commit(txid TxnID, txMgr *TransactionManager) error
 }
@@ -39,6 +41,9 @@ type BTree struct {
 	bm         *BufferManager
 	wal        *WAL
 	rootPageID uint32
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+	bgWg       sync.WaitGroup
 }
 
 // NewBTree creates a new B+ Tree instance. It initializes the underlying buffer manager
@@ -64,6 +69,7 @@ func NewBTree(tableName string, dir string) (*BTree, error) {
 		bm:         bm,
 		wal:        wal,
 		rootPageID: 0,
+		stopCh:     make(chan struct{}),
 	}
 
 	// Run ARIES Recovery before doing anything else
@@ -120,8 +126,16 @@ func NewBTree(tableName string, dir string) (*BTree, error) {
 	return tree, nil
 }
 
-// Close gracefully shuts down the BTree by flushing all buffers and closing files.
+// Close gracefully shuts down the BTree by stopping background routines,
+// flushing all buffers, and closing files.
 func (tree *BTree) Close() error {
+	tree.stopOnce.Do(func() {
+		if tree.stopCh != nil {
+			close(tree.stopCh)
+		}
+	})
+	tree.bgWg.Wait()
+
 	if tree.wal != nil {
 		tree.wal.Close()
 	}
@@ -154,15 +168,27 @@ func (tree *BTree) Checkpoint() error {
 
 // StartCheckpointRoutine launches a background goroutine that performs fuzzy checkpoints periodically.
 func (tree *BTree) StartCheckpointRoutine(interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	tree.bgWg.Add(1)
 	go func() {
+		defer tree.bgWg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
 		for {
-			time.Sleep(interval)
-			fmt.Println("[Checkpoint] Starting background checkpoint...")
-			err := tree.Checkpoint()
-			if err != nil {
-				fmt.Printf("[Checkpoint] Error during checkpoint: %v\n", err)
-			} else {
-				fmt.Println("[Checkpoint] Successfully wrote checkpoint.")
+			select {
+			case <-tree.stopCh:
+				return
+			case <-ticker.C:
+				fmt.Println("[Checkpoint] Starting background checkpoint...")
+				err := tree.Checkpoint()
+				if err != nil {
+					fmt.Printf("[Checkpoint] Error during checkpoint: %v\n", err)
+				} else {
+					fmt.Println("[Checkpoint] Successfully wrote checkpoint.")
+				}
 			}
 		}
 	}()
@@ -342,18 +368,98 @@ func (tree *BTree) FindLatest(mvccUserKey []byte, txMgr *TransactionManager) ([]
 	}
 
 	if bestKV == nil {
-		return nil, fmt.Errorf("key not found")
+		return nil, ErrKeyNotFound
 	}
 
 	if bestKV.Flag == KEY_DELETED_FLAG {
-		return nil, fmt.Errorf("key not found (deleted)")
+		return nil, fmt.Errorf("%w (deleted)", ErrKeyNotFound)
 	}
 
 	if bestKV.IsOverflow() {
 		return tree.readOverflowChain(bestKV.Value)
 	}
 
-	return bestKV.Value, nil
+	return bytes.Clone(bestKV.Value), nil
+}
+
+type visibleKeyVersion struct {
+	txID    TxnID
+	deleted bool
+}
+
+// Keys traverses the tree and returns all visible, non-deleted user keys sorted lexicographically.
+func (tree *BTree) Keys(readerTxID TxnID, txMgr *TransactionManager) ([]string, error) {
+	latest := make(map[string]visibleKeyVersion)
+	if err := tree.collectVisibleKeys(tree.rootPageID, readerTxID, txMgr, latest); err != nil {
+		return nil, err
+	}
+
+	keys := make([]string, 0, len(latest))
+	for k, ver := range latest {
+		if !ver.deleted {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys, nil
+}
+
+func (tree *BTree) collectVisibleKeys(pageID uint32, readerTxID TxnID, txMgr *TransactionManager, latest map[string]visibleKeyVersion) error {
+	page, err := tree.bm.FetchPageForRead(pageID, PageTypeInternal)
+	if err != nil {
+		return err
+	}
+
+	if page.GetPageType() == PageTypeLeaf {
+		slotCount := page.getSlotCount()
+		for i := uint16(0); i < slotCount; i++ {
+			c, err := page.Get(i)
+			if err != nil {
+				continue
+			}
+			kv := DeserializeKVCell(c)
+			userKey, versionTxID := ExtractMVCCKey(kv.Key)
+
+			if versionTxID > readerTxID {
+				continue
+			}
+			if versionTxID != readerTxID && txMgr != nil && txMgr.GetStatus(versionTxID) != TXN_COMMITED {
+				continue
+			}
+
+			kStr := string(userKey)
+			if existing, ok := latest[kStr]; !ok || versionTxID >= existing.txID {
+				latest[kStr] = visibleKeyVersion{
+					txID:    versionTxID,
+					deleted: kv.IsDeleted(),
+				}
+			}
+		}
+		return tree.bm.UnpinPage(pageID, false, false)
+	}
+
+	slotCount := page.getSlotCount()
+	children := make([]uint32, 0, slotCount)
+	for i := uint16(0); i < slotCount; i++ {
+		cellData, err := page.Get(i)
+		if err != nil {
+			continue
+		}
+		kCell := DeserializeKeyCell(cellData)
+		if kCell.ChildPageID != 0 {
+			children = append(children, kCell.ChildPageID)
+		}
+	}
+	if err := tree.bm.UnpinPage(pageID, false, false); err != nil {
+		return err
+	}
+
+	for _, childID := range children {
+		if err := tree.collectVisibleKeys(childID, readerTxID, txMgr, latest); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Find searches the B+ tree for the given key and returns the associated value.
@@ -373,16 +479,16 @@ func (tree *BTree) Find(key []byte) ([]byte, error) {
 
 		if bytes.Equal(kv.Key, key) {
 			if kv.IsDeleted() {
-				return nil, fmt.Errorf("key not found") // It was tombstoned!
+				return nil, ErrKeyNotFound // It was tombstoned!
 			}
 			if kv.IsOverflow() {
 				return tree.readOverflowChain(kv.Value)
 			}
-			return kv.Value, nil // Found it!
+			return bytes.Clone(kv.Value), nil // Found it!
 		}
 	}
 
-	return nil, fmt.Errorf("key not found")
+	return nil, ErrKeyNotFound
 }
 
 // Insert adds a new key-value pair to the B+ tree. If the key already exists, it updates it (Upsert).
@@ -494,13 +600,13 @@ func (tree *BTree) upsertCell(key []byte, value []byte, flag uint8, txMgr *Trans
 			// If another transaction is currently modifying this key, we abort (WW Conflict)
 			if status == TXN_RUNNING {
 				tree.bm.UnpinPage(leaf.GetPageID(), false, true)
-				return fmt.Errorf("write-write conflict: key %s is currently locked by active transaction %d", string(writerUserKey), kvTxID)
+				return fmt.Errorf("%w: key %s is currently locked by active transaction %d", ErrWriteConflict, string(writerUserKey), kvTxID)
 			}
 			
 			// If a future transaction already committed a write to this key, we abort (WW Conflict)
 			if status == TXN_COMMITED && kvTxID > writerTxID {
 				tree.bm.UnpinPage(leaf.GetPageID(), false, true)
-				return fmt.Errorf("write-write conflict: key %s was modified by a newer committed transaction %d", string(writerUserKey), kvTxID)
+				return fmt.Errorf("%w: key %s was modified by a newer committed transaction %d", ErrWriteConflict, string(writerUserKey), kvTxID)
 			}
 		}
 

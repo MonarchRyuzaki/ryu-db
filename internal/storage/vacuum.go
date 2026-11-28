@@ -11,15 +11,27 @@ import (
 
 // StartVacuumRoutine launches a background goroutine that runs the vacuum process periodically.
 func (tree *BTree) StartVacuumRoutine(interval time.Duration, txMgr *TransactionManager) {
+	if interval <= 0 {
+		return
+	}
+	tree.bgWg.Add(1)
 	go func() {
+		defer tree.bgWg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
 		for {
-			time.Sleep(interval)
-			fmt.Println("[Vacuum] Starting background cleanup...")
-			err := tree.Vacuum(txMgr)
-			if err != nil {
-				fmt.Printf("[Vacuum] Error during cleanup: %v\n", err)
-			} else {
-				fmt.Println("[Vacuum] Cleanup finished successfully.")
+			select {
+			case <-tree.stopCh:
+				return
+			case <-ticker.C:
+				fmt.Println("[Vacuum] Starting background cleanup...")
+				err := tree.Vacuum(txMgr)
+				if err != nil {
+					fmt.Printf("[Vacuum] Error during cleanup: %v\n", err)
+				} else {
+					fmt.Println("[Vacuum] Cleanup finished successfully.")
+				}
 			}
 		}
 	}()
