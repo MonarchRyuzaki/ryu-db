@@ -83,6 +83,78 @@ Shutting down database...
 
 *(Note: The background Vacuum process gracefully respects active `min_active_txid` before cleaning up old MVCC versions or tombstones).*
 
+## 📦 Using RyuDB as an Embedded Go Library (`pkg/ryudb`)
+
+In addition to the standalone REPL/server, RyuDB exports a thread-safe Go library package (`github.com/MonarchRyuzaki/ryu-db/pkg/ryudb`):
+
+```bash
+go get github.com/MonarchRyuzaki/ryu-db
+```
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/MonarchRyuzaki/ryu-db/pkg/ryudb"
+)
+
+func main() {
+	db, err := ryudb.Open("./data",
+		ryudb.WithCheckpointInterval(30*time.Second),
+		ryudb.WithVacuumInterval(10*time.Second),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+
+	_ = db.Put([]byte("user:1"), []byte("Alice"))
+	val, _ := db.Get([]byte("user:1"))
+	fmt.Printf("Got: %s\n", val)
+
+	// Explicit MVCC transaction with rollback / conflict safety
+	tx, _ := db.Begin()
+	defer tx.Rollback()
+	_ = tx.Put([]byte("acct"), []byte("200"))
+	_ = tx.Commit()
+}
+```
+
+## 🔌 Alternative Usage: Run RyuDB over Redis Protocol via PolyKV
+
+Want to connect to RyuDB using standard `redis-cli`, run Redis-style `MULTI` / `EXEC` / `DISCARD` and interactive `BEGIN` / `COMMIT` / `ROLLBACK` over RESP v2, or benchmark it directly against a Bitcask engine ([BigCat](https://github.com/MonarchRyuzaki/bigcat))?
+
+**[PolyKV](https://github.com/MonarchRyuzaki/polykv)** wraps RyuDB and BigCat behind a single swappable RESP v2 server:
+
+```bash
+# 1. Clone and build PolyKV
+git clone https://github.com/MonarchRyuzaki/polykv.git
+cd polykv
+go build -o bin/polykv ./cmd/polykv
+
+# 2. Start PolyKV using RyuDB (ARIES WAL + MVCC B-Tree)
+./bin/polykv -engine=ryudb -port=6380 -dir=./data-ryudb
+
+# 3. Connect with redis-cli
+redis-cli -p 6380
+127.0.0.1:6380> ENGINE
+"ryudb"
+127.0.0.1:6380> BEGIN
+OK
+127.0.0.1:6380> SET acct "200"
+OK
+127.0.0.1:6380> COMMIT
+OK
+127.0.0.1:6380> COMPACT
+OK
+```
+
+> Check [PolyKV Benchmarks](https://github.com/MonarchRyuzaki/polykv/blob/main/docs/BENCHMARKS.md) to see head-to-head throughput, latency, cold startup, and ACID tradeoffs between RyuDB and BigCat.
+
 ## 📚 Architecture Deep-Dives
 If you want to learn more about how the internals of this database work, read the detailed architectural design documents:
 - [Mutation & Vacuum Architecture](./docs/mutation_and_vacuum_plan.md)
